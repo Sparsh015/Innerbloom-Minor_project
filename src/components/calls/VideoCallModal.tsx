@@ -58,6 +58,8 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
   const connectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const offerRetryRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
+  const remoteStreamRef = useRef<MediaStream | null>(null);
+  const remoteOfferSdpRef = useRef<string | null>(null);
   const mediaReadyRef = useRef(false);
   const acceptedRef = useRef(false);
   const offerSentRef = useRef(false);
@@ -102,6 +104,8 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
     localStreamRef.current = null;
     try { pcRef.current?.close(); } catch { /* ignore */ }
     pcRef.current = null;
+    remoteStreamRef.current = null;
+    remoteOfferSdpRef.current = null;
   }, []);
 
   // ── end call ─────────────────────────────────────────────────────────
@@ -208,16 +212,24 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
       dwarn("sendOffer skipped: media not ready", { reason });
       return;
     }
-    // Avoid duplicate offers once negotiation is progressing/answered.
-    if (pc.signalingState !== "stable" && offerSentRef.current) {
-      dlog("sendOffer skipped: signaling not stable", { reason, state: pc.signalingState });
-      return;
-    }
     if (pc.remoteDescription?.type === "answer") {
       dlog("sendOffer skipped: answer already set", { reason });
       return;
     }
     try {
+      // If an offer was already created, resend the same SDP. Creating a second
+      // offer in have-local-offer would throw, but the first signal may have
+      // been delivered before the peer's signaling socket was open.
+      if (pc.localDescription?.type === "offer") {
+        const ok = sendSignal("offer", { sdp: pc.localDescription.sdp, type: pc.localDescription.type });
+        offerSentRef.current = true;
+        dlog("offer resent", { reason, ok, sdpLen: pc.localDescription.sdp?.length ?? 0 });
+        return;
+      }
+      if (pc.signalingState !== "stable") {
+        dlog("sendOffer skipped: signaling not stable", { reason, state: pc.signalingState });
+        return;
+      }
       dlog("creating offer", { reason, signalingState: pc.signalingState });
       const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
       await pc.setLocalDescription(offer);
@@ -262,12 +274,16 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
 
     pc.ontrack = (event) => {
       dlog("remote track received", { kind: event.track.kind, streams: event.streams.length, readyState: event.track.readyState });
+      const inbound = event.streams[0] ?? remoteStreamRef.current ?? new MediaStream();
+      if (!event.streams[0] && !inbound.getTracks().includes(event.track)) {
+        inbound.addTrack(event.track);
+      }
+      remoteStreamRef.current = inbound;
       if (remoteVideoRef.current) {
-        const inbound = event.streams[0] ?? new MediaStream([event.track]);
         remoteVideoRef.current.srcObject = inbound;
         remoteVideoRef.current.play().catch((e) => dwarn("remote video play failed", e));
-        if (callActiveRef.current) setPhase("connected");
       }
+      if (callActiveRef.current) setPhase("connected");
     };
 
     pc.onicecandidate = (event) => {
@@ -314,6 +330,13 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
+    let resolveSocketReady: (() => void) | undefined;
+    let rejectSocketReady: ((reason?: unknown) => void) | undefined;
+    const socketReady = new Promise<void>((resolve, reject) => {
+      resolveSocketReady = resolve;
+      rejectSocketReady = reject;
+    });
+
     // Caller: if already accepted (edge case) or once accepted, start offer with retries
     const startCallerNegotiation = () => {
       if (!isCaller || !acceptedRef.current) return;
@@ -345,6 +368,7 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
 
     ws.onopen = () => {
       dlog("signaling websocket open");
+      resolveSocketReady?.();
       // let peer know we're ready (harmless if backend ignores/acks)
       sendSignal("ping");
       if (isCaller) {
@@ -370,9 +394,19 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
       dlog("signaling recv", { type, delivered: msg.delivered, msgType: msg.msg_type });
 
       if (type === "offer" && !isCaller && payload) {
+        const sdp = typeof payload.sdp === "string" ? payload.sdp : "";
+        if (remoteOfferSdpRef.current === sdp) {
+          dlog("ignored duplicate offer", { sdpLen: sdp.length });
+          return;
+        }
+        if (pc.signalingState !== "stable") {
+          dlog("ignored offer in signaling state", { state: pc.signalingState, sdpLen: sdp.length });
+          return;
+        }
         try {
-          dlog("received offer", { sdpLen: (payload.sdp as string | undefined)?.length ?? 0 });
-          setPhase("connecting");
+          remoteOfferSdpRef.current = sdp;
+          dlog("received offer", { sdpLen: sdp.length });
+          setPhase(prev => (prev === "connected" ? prev : "connecting"));
           await pc.setRemoteDescription(new RTCSessionDescription(payload as RTCSessionDescriptionInit));
           await flushPendingCandidates();
           const answer = await pc.createAnswer();
@@ -437,13 +471,27 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
 
     ws.onerror = (e) => {
       derr("signaling websocket error", e);
+      rejectSocketReady?.(e);
       if (callActiveRef.current && phase !== "ended") {
         toast.error("Signaling connection error.");
       }
     };
     ws.onclose = (e) => {
       dlog("signaling websocket closed", { code: e.code, reason: e.reason });
+      rejectSocketReady?.(new Error(`Signaling socket closed (${e.code})`));
     };
+
+    try {
+      await socketReady;
+      dlog("signaling websocket ready");
+    } catch (e) {
+      derr("signaling websocket failed to open", e);
+      if (callActiveRef.current) {
+        toast.error("Signaling connection failed.");
+        await endCall("failed");
+      }
+      return;
+    }
   }, [call.id, endCall, flushPendingCandidates, onAccepted, sendOffer, sendSignal]);
 
   // Caller: if acceptance detected (WS or REST poll fallback) while sockets/media
@@ -490,9 +538,11 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
     acceptedRef.current = true;
     dlog("callee accepting call");
     try {
+      // Bring up media + signaling before telling the caller to send its offer.
+      // Otherwise the offer can arrive while only the listener socket is open.
+      await initWebRTC(false); // callee = not caller
       await updateCallStatus(call.id, "accepted");
       onAccepted?.();
-      await initWebRTC(false); // callee = not caller
     } catch (e) {
       derr("failed to accept call", e);
       toast.error(e instanceof Error ? e.message : "Failed to accept call");
