@@ -153,7 +153,17 @@ export function FacialAutoCheckProvider({ children }: { children: ReactNode }) {
 
   const setManualCameraActive = useCallback((active: boolean) => {
     manualCameraRef.current = active;
-  }, []);
+    // A video call (or manual check-in) owns the camera. Release any stream the
+    // auto check-in holds so it does not compete for the same device, which can
+    // make the call send black frames on some hardware/browsers.
+    if (active) {
+      stopCamera();
+      if (enabledRef.current) {
+        scheduleNext(Date.now() + intervalMs);
+        setStatus("waiting");
+      }
+    }
+  }, [intervalMs, scheduleNext, stopCamera]);
 
   const runCheck = useCallback(async () => {
     if (

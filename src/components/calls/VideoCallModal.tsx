@@ -8,13 +8,14 @@
  * Privacy: camera and microphone are only activated after explicit user action
  * (caller starts call; callee accepts).
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import {
   Video, VideoOff, Mic, MicOff, PhoneOff, Phone, PhoneCall, PhoneMissed,
   User as UserIcon
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
+import { FacialAutoCheckContext } from "@/components/facial-auto-check/facialAutoCheckContext";
 import { callHistory, callWebSocketUrl, getIceServers, updateCallStatus, type VideoCall } from "@/lib/api";
 
 // ─── types ────────────────────────────────────────────────────────────────
@@ -44,6 +45,7 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
   const [elapsed, setElapsed] = useState(0);
   const [ringElapsed, setRingElapsed] = useState(0);
   const [callerAccepted, setCallerAccepted] = useState(false);
+  const [needsUserGesture, setNeedsUserGesture] = useState(false);
 
   // DOM refs
   const localVideoRef = useRef<HTMLVideoElement>(null);
@@ -72,6 +74,14 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
   const dlog = (...args: unknown[]) => console.log(logPrefix, ...args);
   const dwarn = (...args: unknown[]) => console.warn(logPrefix, ...args);
   const derr = (...args: unknown[]) => console.error(logPrefix, ...args);
+
+  // Facial auto check-ins must not compete with the call for the camera. This is
+  // a no-op when the modal is rendered outside the provider.
+  const setManualCameraActive = useContext(FacialAutoCheckContext)?.setManualCameraActive;
+  useEffect(() => {
+    setManualCameraActive?.(true);
+    return () => setManualCameraActive?.(false);
+  }, [setManualCameraActive]);
 
   // ── helpers ──────────────────────────────────────────────────────────
 
@@ -250,8 +260,38 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
     // 1. Get local media
     let stream: MediaStream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-      dlog("media stream acquired", { tracks: stream.getTracks().map(t => ({ kind: t.kind, enabled: t.enabled, readyState: t.readyState })) });
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "user",
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+          audio: true,
+        });
+      } catch (constraintError) {
+        // Some desktop/virtual cameras reject the preferred constraints.
+        if (constraintError instanceof DOMException && constraintError.name === "OverconstrainedError") {
+          dwarn("preferred camera constraints unsupported; retrying with defaults");
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        } else {
+          throw constraintError;
+        }
+      }
+      const videoTrack = stream.getVideoTracks()[0];
+      dlog("media stream acquired", {
+        tracks: stream.getTracks().map(t => ({ kind: t.kind, enabled: t.enabled, readyState: t.readyState })),
+        videoLabel: videoTrack?.label,
+        videoSettings: videoTrack?.getSettings?.(),
+        videoMuted: videoTrack?.muted,
+      });
+      videoTrack?.addEventListener("mute", () => dwarn("local video track muted (camera may be in use by another app/tab)"));
+      videoTrack?.addEventListener("unmute", () => dlog("local video track unmuted"));
+      void navigator.mediaDevices.enumerateDevices()
+        .then(devices => dlog("available video inputs", devices
+          .filter(d => d.kind === "videoinput")
+          .map(d => ({ label: d.label, deviceId: d.deviceId }))))
+        .catch(() => undefined);
     } catch (e) {
       derr("getUserMedia failed", e);
       toast.error("Camera/microphone access denied. Please allow access and try again.");
@@ -262,6 +302,7 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
     mediaReadyRef.current = true;
     if (localVideoRef.current) {
       localVideoRef.current.srcObject = stream;
+      localVideoRef.current.play().catch((e) => dwarn("local video play failed", e));
     }
 
     // 2. Build peer connection
@@ -272,6 +313,36 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
 
     stream.getTracks().forEach(track => pc.addTrack(track, stream));
 
+    const tryPlayRemote = () => {
+      const el = remoteVideoRef.current;
+      if (!el) return;
+      const result = el.play();
+      if (result && typeof result.catch === "function") {
+        result
+          .then(() => setNeedsUserGesture(false))
+          .catch((e) => {
+            // Autoplay with audio can be blocked until the user interacts.
+            dwarn("remote video autoplay blocked; waiting for user gesture", e);
+            setNeedsUserGesture(true);
+          });
+      }
+    };
+
+    // Only mark the call "connected" once media can actually flow. Setting it in
+    // ontrack is wrong: ontrack fires during SDP negotiation, before ICE has
+    // connected, so a failed cross-network (STUN-only) call would show a black
+    // remote video instead of staying on "Connecting…".
+    const markConnected = () => {
+      if (!callActiveRef.current) return;
+      if (!pc.remoteDescription) return;
+      dlog("media connection established", {
+        connectionState: pc.connectionState,
+        iceConnectionState: pc.iceConnectionState,
+      });
+      setPhase(prev => (prev === "ended" ? prev : "connected"));
+      tryPlayRemote();
+    };
+
     pc.ontrack = (event) => {
       dlog("remote track received", { kind: event.track.kind, streams: event.streams.length, readyState: event.track.readyState });
       const inbound = event.streams[0] ?? remoteStreamRef.current ?? new MediaStream();
@@ -281,9 +352,14 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
       remoteStreamRef.current = inbound;
       if (remoteVideoRef.current) {
         remoteVideoRef.current.srcObject = inbound;
-        remoteVideoRef.current.play().catch((e) => dwarn("remote video play failed", e));
+        tryPlayRemote();
       }
-      if (callActiveRef.current) setPhase("connected");
+      const checkLive = () => {
+        if (event.track.readyState === "live" && !event.track.muted) markConnected();
+      };
+      event.track.onunmute = checkLive;
+      event.track.onended = () => dwarn("remote track ended", { kind: event.track.kind });
+      checkLive();
     };
 
     pc.onicecandidate = (event) => {
@@ -297,7 +373,9 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
 
     pc.oniceconnectionstatechange = () => {
       dlog("iceConnectionState", pc.iceConnectionState);
-      if (pc.iceConnectionState === "failed") {
+      if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+        markConnected();
+      } else if (pc.iceConnectionState === "failed") {
         toast.error("Connection failed (ICE). A TURN server may be required on different networks.");
         endCall("failed");
       } else if (pc.iceConnectionState === "disconnected") {
@@ -313,7 +391,9 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
 
     pc.onconnectionstatechange = () => {
       dlog("connectionState", pc.connectionState);
-      if (pc.connectionState === "failed") {
+      if (pc.connectionState === "connected") {
+        markConnected();
+      } else if (pc.connectionState === "failed") {
         toast.error("Call connection failed.");
         endCall("failed");
       } else if (pc.connectionState === "disconnected" || pc.connectionState === "closed") {
@@ -407,7 +487,7 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
           remoteOfferSdpRef.current = sdp;
           dlog("received offer", { sdpLen: sdp.length });
           setPhase(prev => (prev === "connected" ? prev : "connecting"));
-          await pc.setRemoteDescription(new RTCSessionDescription(payload as RTCSessionDescriptionInit));
+          await pc.setRemoteDescription(new RTCSessionDescription(payload as unknown as RTCSessionDescriptionInit));
           await flushPendingCandidates();
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
@@ -422,7 +502,7 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
         try {
           dlog("received answer", { sdpLen: (payload.sdp as string | undefined)?.length ?? 0 });
           if (pc.signalingState === "have-local-offer" || !pc.remoteDescription) {
-            await pc.setRemoteDescription(new RTCSessionDescription(payload as RTCSessionDescriptionInit));
+            await pc.setRemoteDescription(new RTCSessionDescription(payload as unknown as RTCSessionDescriptionInit));
             await flushPendingCandidates();
             if (offerRetryRef.current) { clearInterval(offerRetryRef.current); offerRetryRef.current = null; }
           } else {
@@ -599,6 +679,14 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
   const formatTime = (s: number) =>
     `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 
+  const enableRemotePlayback = () => {
+    const el = remoteVideoRef.current;
+    if (!el) return;
+    el.play()
+      .then(() => setNeedsUserGesture(false))
+      .catch((e) => console.warn(logPrefix, "remote video still blocked", e));
+  };
+
   // ── render ────────────────────────────────────────────────────────────
 
   return (
@@ -611,8 +699,24 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
             ref={remoteVideoRef}
             autoPlay
             playsInline
+            onLoadedMetadata={(e) => {
+              e.currentTarget.play()
+                .then(() => setNeedsUserGesture(false))
+                .catch(() => setNeedsUserGesture(true));
+            }}
             className={`w-full h-full object-cover ${phase === "connected" ? "block" : "hidden"}`}
           />
+
+          {phase === "connected" && needsUserGesture && (
+            <button
+              type="button"
+              onClick={enableRemotePlayback}
+              className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-black/70 text-white"
+            >
+              <Video className="w-8 h-8" />
+              <span className="text-sm">Tap to enable video &amp; audio</span>
+            </button>
+          )}
 
           {/* Placeholder when not yet connected */}
           {phase !== "connected" && (
@@ -655,6 +759,7 @@ export function VideoCallModal({ call, role, onClose, onAccepted }: VideoCallMod
               autoPlay
               playsInline
               muted
+              onLoadedMetadata={(e) => { void e.currentTarget.play().catch(() => undefined); }}
               className={`w-full h-full object-cover ${camOn ? "block" : "hidden"}`}
             />
             {!camOn && (
